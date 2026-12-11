@@ -4,6 +4,10 @@
 
 mode_id：`http-candidate`。2026-11-02（Asia/Shanghai）建档，初始证据来自已发布历史及2026-11-01摘要；建档没有新模型请求或测试。此页持续追加，阶段结束不停止运营。共同记录字段、比较约束见[能力证据总入口](capability-boundaries.md)，执行者先读[长期运营prompt](../prompts/capability-operations.md)。
 
+## 2026-12-12 · 周期边界夹具的坐标错误
+
+`NIM-ODD-PROFILE-FIXTURES-001` 一次普通 HTTP，四条 JSON 候选中两条不满足 `cap < S`，两条在切口而非旧源处置位，因而预期值错误。原样采用 0。该合同同时提供环形坐标和四个精确计数定义，宿主以独立逐切枚举判定，再运行自编回归输入。首有效内容 150.449 秒，总时长 152.708 秒，521 个输入 token 和 426 个输出 token，缓存量未报告。服务曾在同次请求期间报告加载模型；没有拆出纯生成时长。下一次真实任务宜先请求候选输入，答案由现成预言机生成。 [脱敏证据](evidence/2026-12-12-nim-profile-fixtures.json)
+
 ## 范围与当前判断
 
 owner把稳定system、完整当前源码/合同、变化的任务/诊断组成三消息；模型返回有限候选。文件读取、应用、编测、业务与Git由owner控制。共享入口是[scripts/call.py](../scripts/call.py)，配置来自[config/executor.json](../config/executor.json)；完整请求规范见[使用指南](usage.md)。旧业务caller版本与共享caller版本分别按案例记录，不能视为相同实现。

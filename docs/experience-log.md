@@ -2,6 +2,12 @@
 
 整理日期：2026-11-01。这里保留会改变操作方法的实测与勘误；完整探索过程见 [历史档案](history/README.md)，采用口径见 [能力边界](capability-boundaries.md)。模型案例使用服务别名 `qwen38-coder`，权重、量化和服务构建版本未固定；性能诊断和调用器测试另列，不冒充模型推理实测。
 
+## 2026-12-12 · 周期位集候选与远程整数汇总
+
+周期边界的输入审核分两步。先检查 `H ≤ cap < S`，再按源余数 `(cut-age) mod S` 枚举四个输出。真实试用中模型给了四条候选，两条维度无效，两条预期值错误。宿主自行制作四条回归输入，CPU、GPU 和字面枚举在 101 切完全一致。OpenCode 每日检查首次查询 registry 超时，复查通过后才发起唯一一次 POST。首有效内容 150.449 秒，完整响应 152.708 秒，期间观察到调度器加载模型；尚未分离排队、加载和生成成本。 [脱敏证据](evidence/2026-12-12-nim-profile-fixtures.json)
+
+另用远程 `vector_add` 汇总 134 份真实研究账本。把大整数拆成 15 位整数段，FP32 内每段和精确，主机重组并逐项对照独立整数值。402 段一致，排队 3.495 秒，作业 2.422 秒，用量回执金额约 0.00202 美元。允许与模型并行，但该次回执显示独占。这是接口和精度验收。逐条位查询需整数逻辑，当前注册程序没有该能力。 [CUDA 接口](../deployments/video-generation/docs/unified-model-service.md#cuda-计算)
+
 ## 2026-11-02：两种模式长期分别运营
 
 用户明确要求普通HTTP与OpenCode两种模式分别追踪能力边界，并长期运营。现维护[HTTP独立记录](capability-http.md)、[OpenCode独立记录](capability-opencode.md)和[运营prompt](../prompts/capability-operations.md)，AGENTS规定每个真实结果、环境变化及交接时续记，不以三任务阶段结束为停止依据。

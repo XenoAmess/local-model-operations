@@ -1,0 +1,114 @@
+{
+  "case_id": "NIM-ODD-PROFILE-FIXTURES-001",
+  "mode_id": "http-candidate",
+  "observed_at_local": "2026-12-12T01:00:13+08:00",
+  "task": "Create four synthetic fixtures for a production periodic CUDA profile. The contract gives the legal dimensions, bit-to-edge mapping and all four output definitions. No answers or private data were included.",
+  "configuration_source": "a0f65f7f10c9e2695220a2de759acc02c18ce46e",
+  "model_alias": "qwen38-coder",
+  "weight_configuration": null,
+  "opencode_preflight": {
+    "installed": "1.19.6",
+    "registry_latest": "1.19.6",
+    "model_posts_before_success": 0,
+    "first_check": "pnpm registry lookup timed out at 30 s",
+    "second_check": "same day passed"
+  },
+  "request": {
+    "count": 1,
+    "roles": [
+      "system",
+      "user",
+      "user"
+    ],
+    "temperature": 0,
+    "max_tokens": 1200,
+    "enable_thinking": false,
+    "stream": true,
+    "output": "JSON fixtures",
+    "tools": false
+  },
+  "response": {
+    "http_status": 200,
+    "started_at_utc": "2026-12-11T17:00:13.255237+00:00",
+    "at_utc": "2026-12-11T17:02:45.963339+00:00",
+    "first_nonempty_content_delta_ms": 150448.55018495582,
+    "total_ms": 152707.9824609682,
+    "finish_reason": "stop",
+    "sse_done": true,
+    "usage": {
+      "prompt_tokens": 521,
+      "completion_tokens": 426,
+      "total_tokens": 947
+    },
+    "cached_prompt_tokens_if_reported": null
+  },
+  "result": {
+    "accepted_without_changes": 0,
+    "candidate_count": 4,
+    "invalid_dimensions": 2,
+    "wrong_expected_values": 2,
+    "outcome": "owner replaced all four; no model data adopted",
+    "candidate_audit": [
+      {
+        "id": "high_word",
+        "outcome": "invalid_dimension"
+      },
+      {
+        "id": "post_boundary",
+        "outcome": "invalid_dimension"
+      },
+      {
+        "id": "all_blocked",
+        "outcome": "wrong_oracle",
+        "literal": [
+          0,
+          0,
+          3,
+          0
+        ],
+        "returned": [
+          3,
+          2,
+          0,
+          2
+        ]
+      },
+      {
+        "id": "chord_and_cap",
+        "outcome": "wrong_oracle",
+        "literal": [
+          0,
+          0,
+          5,
+          0
+        ],
+        "returned": [
+          2,
+          2,
+          5,
+          2
+        ]
+      }
+    ],
+    "owner_gpu_cpu_oracle_agreement_cuts": 101
+  },
+  "timing_scope": "One cold-path wall observation. Scheduler also showed loading_llm_worker during the request. Model execution time and owner time were not isolated.",
+  "separate_cuda_worker_pilot": {
+    "verified_profiles": 134,
+    "verified_limbs": 402,
+    "program": "vector_add",
+    "dtype": "float32",
+    "device": "NVIDIA RTX 6000D",
+    "queue_seconds": 3.4953441619873047,
+    "run_seconds": 2.421938180923462,
+    "worker_metering": {
+      "currency": "USD",
+      "basis": "gpu_reserved_seconds",
+      "seconds": 2.419042,
+      "usd_per_gpu_hour": 3.0,
+      "amount": 0.00201587
+    },
+    "observed_vram_bytes": 593494016,
+    "shared_with_llm": false
+  }
+}
