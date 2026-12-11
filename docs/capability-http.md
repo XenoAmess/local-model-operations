@@ -8132,3 +8132,7 @@ Owner规范准备152规划与配对：每包97Lua51／53、119ZIP／目标字节
 ### 2026-11-25 Civ6 Alpha4 release preparation
 
 Configured qwen38-coder absent from a successful models GET; health GET200. Two GETs, no generation POST/candidate/adoption/fallback. Owner completed release preparation; no generation capability credit. [Finite evidence](evidence/2026-11-25-civ6-alpha4-release-availability.json).
+
+### 2026-12-12 Windows 构建回执归类
+
+`qwen38-coder` 对 7 条脱敏的实际验收记录输出 7 行结构化台账。独立参考表核对全部 28 个字段，候选原样采用。一次 SSE 请求 HTTP 200，以 `stop` 和 `[DONE]` 结束，395 输入 token、288 输出 token，首次有效内容 149.591 秒、总耗时 151.104 秒。队列、服务启动和生成前等待各占多少尚无测量。验证范围为已给定判据的归类。[脱敏案例](evidence/2026-12-12-http-build-receipt-triage.json)

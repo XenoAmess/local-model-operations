@@ -604,3 +604,9 @@ Owner按正确单flag生成普通136的enabled／control私有119文件配对，
 ### 2026-11-16：交接要说明可安全接续的现场，而不是只列进展
 
 [交接](https://github.com/XenoAmess/civ6_dev/blob/ed31d5b9e2aa63e84d29ab6f383782fc4c2445c2/docs/handoff-2026-11-16.md)保留ABORTED90与原B_plan76msFAIL，区分READY预留和原生END、后续ready移民快照和首次失败瞬时、旧8650807与新4390940。中止时先导出／撤钩／核子进程及动作门，再显式释放互斥；不按PID消失或超时删锁。交接前恢复普通119文件、核保护档、明确历史PID端点和LOCAL_ONLY不可随Git迁移，下一位先新鲜确认。Owner保存包装重复分号的失败发生在编译／意图前，保留原件，修正后只保存一次，不记给模型或产品。
+
+### 2026-12-12 本地模型回执归类与小批远程 CUDA 验算
+
+模型拿到固定事件词表和脱敏记录后，7 行台账逐项验证通过，原样采用。首个有效输出约等了 150 秒，适合在其他工作并行时做积攒后的归类。OpenCode 的独立维护发生在调用前，pnpm 跳过启动器构建时，核过的 Windows 平台二进制用同盘硬链接修复了包装入口。共享每日检查随后实际通过 1.19.6。[脱敏案例](evidence/2026-12-12-http-build-receipt-triage.json)
+
+一次独立的远程 `vector_add` 作业核对了 4 个可精确表示的整数和，与本地 CPU 逐项一致。客户端约 3.043 秒收齐结果，计量回执记 1.301838 GPU 独占秒。本次结果支持既有小任务接口和计量回执的验收。[CUDA 整数位集筛选接口草案](../deployments/video-generation/docs/cuda-bitset-filter-v1-proposal.md)
