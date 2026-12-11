@@ -202,14 +202,18 @@ class QueueStore:
         return [dict(row, _queue_revision=revision) for row in rows]
 
     def ready_small_compute(self):
+        from cuda_compute import MODEL, PROGRAM_CLASSES
+        programs = tuple(name for name, kind in PROGRAM_CLASSES.items() if kind == "small")
+        placeholders = ",".join("?" for _ in programs)
         with self.connection() as db:
             db.execute("BEGIN")
             revision = self._state_value(db, "queue_revision", 0)
             row = db.execute(
-                "SELECT * FROM jobs WHERE model='cuda-compute' AND status='queued' "
-                "AND json_extract(payload,'$.program')='vector_add' "
+                "SELECT * FROM jobs WHERE model=? AND status='queued' "
+                f"AND json_extract(payload,'$.program') IN ({placeholders}) "
                 "AND coalesce(json_extract(payload,'$.allow_llm_parallel'),1)=1 "
-                "ORDER BY priority DESC,front_order DESC,created,id LIMIT 1"
+                "ORDER BY priority DESC,front_order DESC,created,id LIMIT 1",
+                (MODEL, *programs),
             ).fetchone()
         return dict(self.decode(row), _queue_revision=revision) if row else None
 

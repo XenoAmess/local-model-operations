@@ -517,7 +517,7 @@ class Scheduler:
             return
         result = json.loads((folder / "result.json").read_text())
         time_field = "gpu_shared_seconds" if shared else "gpu_reserved_seconds"
-        receipt = {key: value for key, value in result.items() if key not in {"values", "checksum"}}
+        receipt = {key: value for key, value in result.items() if key not in {"values", "checksum", "accepted_indices"}}
         atomic_json(folder / "result-meta.json", receipt | {time_field: round(seconds, 6),
                     "shared_with_llm": shared, "metering": metering(seconds, rate, shared=shared)})
         self.store.change(job["id"], "completed", only_running=True)

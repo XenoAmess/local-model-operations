@@ -55,11 +55,12 @@ curl -X PUT http://192.168.1.11:8080/v1/queue/preferences \
 
 ## CUDA 计算
 
-`POST /v1/compute/jobs` 通过 Bifrost 提交，成功时返回 HTTP 202、`compute_…` 作业 ID 和 `result_url`。两个注册程序均在本机 NVIDIA GPU 上执行 FP32 计算。可选整数 `priority` 为 −1000 至 1000，默认为 0。任务类别由服务端根据程序确定。相同 `Idempotency-Key` 和参数重试会返回原作业，改用不同参数时返回冲突。
+`POST /v1/compute/jobs` 通过 Bifrost 提交，成功时返回 HTTP 202、`compute_…` 作业 ID 和 `result_url`。注册程序在本机 NVIDIA GPU 上运行。向量与矩阵计算使用 FP32，位集筛选使用精确的整数位运算。可选整数 `priority` 为 −1000 至 1000，默认为 0。任务类别由服务端根据程序确定。相同 `Idempotency-Key` 和参数重试会返回原作业，改用不同参数时返回冲突。
 
 | 任务类别 | 参数 | 调度 |
 | --- | --- | --- |
 | 小任务，低于 1 GB 显存 | `program=vector_add`，提交等长的 `a` 和 `b`，各含 1 至 65,536 个有限数，范围 ±1e20 | 默认可与正在执行的 Qwen 请求并行，一次最多一个小任务。启动前要求至少 2 GiB 空闲显存和足够的主内存余量。余量不足则继续排队。传 `allow_llm_parallel:false` 可要求独占。 |
+| 小任务，低于 1 GB 显存 | `program=bitset_filter_v1`，按交集置位数和可选子集条件筛选两组整数掩码 | 与 `vector_add` 共用小任务调度规则。 |
 | 大任务 | `program=matrix_multiply`，提供方阵边长 `size`（10,240 至 16,384）和可选整数 `seed`，返回乘积矩阵所有元素的总和 `checksum` | 与 Qwen、视频、Blender 及其它 CUDA 任务互斥，等 GPU 安全边界后启动。 |
 
 ```bash
@@ -80,6 +81,28 @@ curl -fsS "$base/v1/compute/jobs/$job/result"
 `GET /v1/queue/jobs?model=cuda-compute` 可分页查队列，也可用现有接口调整未开始任务的优先级。两类 CUDA 作业共用 16 个未完成任务的额度，单次隔离 worker 的运行上限为 120 秒。并行小任务主内存上限为 2 GiB，独占任务为 6 GiB，均受 88 GiB 聚合限制。小任务限制 PyTorch 分配器使用量，并核验 NVIDIA 上报的进程显存。结果未就绪时下载返回 HTTP 409。
 
 当前暂按 **$3 / CUDA worker 小时**折算，按秒结算。计时从调度器启动隔离 worker 到 worker 退出，包含启动、数据传输、计算和清理。独占任务回执使用 `gpu_reserved_seconds`，与 Qwen 并行的小任务使用 `gpu_shared_seconds` 并标记 `shared_with_llm:true`。排队、查询和下载不计费，失败和取消费用为零。状态回执的 `result.metering` 和 `/v1/usage` 可核对用量。Bifrost 费用页按 `cuda-compute` 查找，开启分组可把提交与终态费用关联。内部借用 Bifrost 的视频作业结算协议，因此日志类型显示为 `video_generation` 和 `video_retrieve`。后台终态结算无需客户端持续轮询。[费率配置](../deployment/bifrost/market-pricing.json) · [Bifrost 费用页](http://192.168.1.11:8080/workspace/logs)
+
+### CUDA 位集筛选
+
+在 `POST /v1/compute/jobs` 请求体中提交：
+
+```json
+{
+  "program": "bitset_filter_v1",
+  "width": 13,
+  "a": [3, 5, 8],
+  "b": [7, 1, 8],
+  "require_subset": true,
+  "min_intersection_popcount": 1,
+  "max_intersection_popcount": 2
+}
+```
+
+`width` 是 1 至 32 的整数，`a` 和 `b` 各提交 1 至 65,536 个整数掩码，长度须相同，掩码须小于 `2^width` 且非负。每行计算 `popcount(a[i] & b[i])`，保留落在闭区间内的行。区间下界默认 0，上界默认 `width`。设置 `require_subset: true` 时，同时要求 `a[i] & b[i] == a[i]`，默认关闭。掩码和区间边界在入队前校验，非法请求返回 HTTP 422。
+
+下载结果的 `input_count` 是输入行数，`accepted_indices` 是从 0 开始的有序原始行号。示例返回 `input_count: 3` 和 `accepted_indices: [0, 2]`。没有命中时返回空数组。查询、取消、幂等和计量沿用 CUDA 队列接口。
+
+RTX 6000D 实测结果与 Python 整数参照逐项一致，覆盖提案示例、1 位与 32 位掩码边界、空命中、65,536 对全命中以及 65,536 对混合筛选。三次同样的满批混合筛选从 HTTP 提交到结果下载耗时 2.39–2.48 秒，中位数 2.40 秒，包含排队、worker 启动、状态轮询和结果传输。满批作业的 NVIDIA 进程显存观测值约 596 MB。
 
 ## Blender 白绮动作验收
 

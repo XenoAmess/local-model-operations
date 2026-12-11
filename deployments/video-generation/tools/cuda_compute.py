@@ -15,10 +15,12 @@ RUNTIME_SECONDS = 120
 SMALL_ALLOCATOR_BYTES = 256 * 1024**2
 SMALL_VRAM_BYTES = 1_000_000_000
 LLM_HEADROOM_MIB = 2048
-PROGRAM_CLASSES = {"vector_add": "small", "matrix_multiply": "large"}
+PROGRAM_CLASSES = {"vector_add": "small", "matrix_multiply": "large", "bitset_filter_v1": "small"}
 
 Scalar = Annotated[float, Field(strict=True, ge=-1e20, le=1e20, allow_inf_nan=False)]
 Vector = Annotated[list[Scalar], Field(min_length=1, max_length=MAX_ELEMENTS)]
+Mask = Annotated[int, Field(strict=True, ge=0, le=2**32 - 1)]
+Masks = Annotated[list[Mask], Field(min_length=1, max_length=MAX_ELEMENTS)]
 
 
 class JobRequest(BaseModel):
@@ -46,7 +48,31 @@ class MatrixMultiply(JobRequest):
     allow_llm_parallel: Literal[False] = False
 
 
-COMPUTE_REQUEST = TypeAdapter(Annotated[VectorAdd | MatrixMultiply, Field(discriminator="program")])
+class BitsetFilterV1(JobRequest):
+    program: Literal["bitset_filter_v1"]
+    width: int = Field(ge=1, le=32, strict=True)
+    a: Masks
+    b: Masks
+    require_subset: bool = Field(default=False, strict=True)
+    min_intersection_popcount: int = Field(default=0, ge=0, le=32, strict=True)
+    max_intersection_popcount: int = Field(default=32, ge=0, le=32, strict=True)
+    allow_llm_parallel: bool = Field(default=True, strict=True)
+
+    @model_validator(mode="after")
+    def validate_batch(self):
+        if "max_intersection_popcount" not in self.model_fields_set:
+            self.max_intersection_popcount = self.width
+        if len(self.a) != len(self.b):
+            raise ValueError("a and b must have the same length")
+        if max(max(self.a), max(self.b)) >= 1 << self.width:
+            raise ValueError("all masks must fit width")
+        if not self.min_intersection_popcount <= self.max_intersection_popcount <= self.width:
+            raise ValueError("intersection bounds must satisfy min <= max <= width")
+        return self
+
+
+COMPUTE_REQUEST = TypeAdapter(Annotated[VectorAdd | MatrixMultiply | BitsetFilterV1,
+                                       Field(discriminator="program")])
 
 
 def llm_shareable(payload):

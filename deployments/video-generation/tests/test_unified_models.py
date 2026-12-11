@@ -137,6 +137,35 @@ class UnifiedModelTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_bitset_filter_validates_before_enqueue_and_uses_small_queue(self):
+        payload = {"program": "bitset_filter_v1", "width": 32, "a": [0, 2**32 - 1], "b": [1, 2**31]}
+        with patch("serve_unified_models.WORKER_PYTHON", Path(sys.executable)), TestClient(create_app(self.store)) as client:
+            for changes in ({"width": 31}, {"width": True}, {"width": 0}, {"width": 33},
+                            {"a": [False, 0]}, {"a": [1.0, 0]}, {"a": [1, -1]}, {"a": [1, 2**32]},
+                            {"a": [], "b": []}, {"b": [0]}, {"require_subset": "true"},
+                            {"max_intersection_popcount": None}, {"max_intersection_popcount": 33},
+                            {"min_intersection_popcount": 2, "max_intersection_popcount": 1}):
+                with self.subTest(changes=changes):
+                    self.assertEqual(client.post("/v1/compute/jobs", json=payload | changes).status_code, 422)
+            self.assertIsNone(self.store.ready_small_compute())
+            base = {"model": "cuda-compute", "compute": payload, "compute_idempotency_key": "bitset"}
+            first = client.post("/v1/videos", json=base)
+            self.assertEqual(first.status_code, 202)
+            job_id = first.json()["id"]
+            explicit = payload | {"min_intersection_popcount": 0, "max_intersection_popcount": 32,
+                                  "require_subset": False}
+            second = client.post("/v1/videos", json=base | {"compute": explicit})
+            self.assertEqual(second.json()["id"], job_id)
+            self.assertEqual(self.store.ready_small_compute()["id"], job_id)
+
+    def test_bitset_filter_defaults_to_width_and_rejects_oversize_batch(self):
+        from pydantic import ValidationError
+        from cuda_compute import COMPUTE_REQUEST, MAX_ELEMENTS
+        payload = {"program": "bitset_filter_v1", "width": 13, "a": [8191], "b": [0]}
+        self.assertEqual(COMPUTE_REQUEST.validate_python(payload).max_intersection_popcount, 13)
+        with self.assertRaises(ValidationError):
+            COMPUTE_REQUEST.validate_python(payload | {"a": [0] * (MAX_ELEMENTS + 1)})
+
     def test_idempotency_and_metering(self):
         payload = {"task_kind": "blender_review", "params": {"samples": 32}}
         first = self.store.enqueue("blender-review", payload, idempotency_key="one")
