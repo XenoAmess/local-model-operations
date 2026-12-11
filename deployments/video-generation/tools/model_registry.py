@@ -6,7 +6,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRY = ROOT / "deployment/video-queue/model-registry.json"
-ADAPTERS = {"omni", "ic", "openai_llm", "blender_review"}
+ADAPTERS = {"omni", "ic", "openai_llm", "blender_review", "cuda_compute"}
 
 
 def load_registry(path=None):

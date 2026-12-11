@@ -201,6 +201,18 @@ class QueueStore:
                               "WHERE j.status='queued' AND (j.dependency IS NULL OR p.status='completed')").fetchall()
         return [dict(row, _queue_revision=revision) for row in rows]
 
+    def ready_small_compute(self):
+        with self.connection() as db:
+            db.execute("BEGIN")
+            revision = self._state_value(db, "queue_revision", 0)
+            row = db.execute(
+                "SELECT * FROM jobs WHERE model='cuda-compute' AND status='queued' "
+                "AND json_extract(payload,'$.program')='vector_add' "
+                "AND coalesce(json_extract(payload,'$.allow_llm_parallel'),1)=1 "
+                "ORDER BY priority DESC,front_order DESC,created,id LIMIT 1"
+            ).fetchone()
+        return dict(self.decode(row), _queue_revision=revision) if row else None
+
     def load_selected(self, jobs):
         """Load request bodies only for the cohort that is about to run."""
         if not jobs:
@@ -219,7 +231,7 @@ class QueueStore:
         if type(priority) is not int or not PRIORITY_MIN <= priority <= PRIORITY_MAX:
             raise ValueError("priority must be an integer from -1000 to 1000")
         now = time.time()
-        prefix = {"llm": "lm_task_", "blender_review": "render_"}.get(request.get("task_kind"), "video_gen_")
+        prefix = {"llm": "lm_task_", "blender_review": "render_", "cuda_compute": "compute_"}.get(request.get("task_kind"), "video_gen_")
         job_id = prefix + uuid.uuid4().hex
         folder = self.jobs / job_id
         digest = hashlib.sha256(json.dumps([request, dependency, priority], sort_keys=True).encode()).hexdigest()
@@ -454,7 +466,14 @@ class QueueStore:
                       "priority": job["priority"], "front_order": job["front_order"]}
             if job["error"]:
                 result["error"] = {"code": "task_failed", "message": job["error"]}
-            for name, field in (("progress.json", "progress"), ("result-meta.json", "result")):
+            if kind == "cuda_compute":
+                from cuda_compute import PROGRAM_CLASSES, llm_shareable
+                result.update(program=request["program"], size_class=PROGRAM_CLASSES[request["program"]],
+                              allow_llm_parallel=llm_shareable(request))
+            files = [("progress.json", "progress")]
+            if kind != "cuda_compute" or job["status"] == "completed":
+                files.append(("result-meta.json", "result"))
+            for name, field in files:
                 try:
                     result[field] = json.loads((folder / name).read_text())
                 except (OSError, ValueError):

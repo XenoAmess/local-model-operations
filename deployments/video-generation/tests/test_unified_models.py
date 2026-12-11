@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import AsyncMock, patch
 import zipfile
 
 from fastapi.testclient import TestClient
@@ -17,6 +18,7 @@ from model_registry import select_job
 from queued_llm import execute_llm_job
 from serve_unified_models import create_app
 from video_queue import OMNI, REFINER, QueueConflict, QueueStore
+from video_gpu_scheduler import Scheduler
 
 
 class UnifiedModelTests(unittest.TestCase):
@@ -51,7 +53,89 @@ class UnifiedModelTests(unittest.TestCase):
             snap = self.store.snapshot()
             self.assertEqual(snap["queued"][0]["id"], parent["id"])
             self.assertEqual(snap["waiting_for_source"][0]["id"], dependent["id"])
-            self.assertEqual(len(client.get("/v1/models").json()["data"]), 4)
+            self.assertIn("cuda-compute", {entry["id"] for entry in client.get("/v1/models").json()["data"]})
+
+    def test_compute_submission_and_terminal_provider_cost(self):
+        payload = {"program": "vector_add", "a": [1, 2], "b": [4, -3], "priority": 5}
+        app = create_app(self.store, bifrost="http://bifrost-test")
+        with patch("serve_unified_models.WORKER_PYTHON", Path(sys.executable)), TestClient(app) as client:
+            async def bifrost_post(url, *, json, headers, timeout):
+                self.assertEqual(url, "http://bifrost-test/v1/videos")
+                self.assertEqual(headers["x-bf-passthrough-extra-params"], "true")
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://provider") as provider:
+                    result = await provider.post("/v1/videos", json=json)
+                self.assertEqual(result.status_code, 202)
+                data = result.json()
+                data["id"] += ":openai"
+                return httpx.Response(200, json=data)
+
+            with patch.object(app.state.client, "post", side_effect=bifrost_post):
+                uri = "/v1/compute/jobs"
+                headers = {"Idempotency-Key": "test-one"}
+                first = client.post(uri, json=payload, headers=headers)
+                self.assertEqual(first.status_code, 202)
+                task = first.json()
+                self.assertEqual(task["kind"], "cuda_compute")
+                self.assertEqual(task["size_class"], "small")
+                self.assertTrue(task["allow_llm_parallel"])
+                self.assertEqual(task["priority"], 5)
+                self.assertEqual(client.post(uri, json=payload, headers=headers).json()["id"], task["id"])
+                self.assertEqual(client.post(uri, json=dict(payload, program="shell")).status_code, 422)
+                self.assertEqual(client.post(uri, json=dict(payload, b=[1])).status_code, 422)
+                self.assertEqual(client.post(uri, json={"program": "matrix_multiply", "size": 10240,
+                                                         "allow_llm_parallel": True}).status_code, 422)
+            task_id = task["id"]
+            self.assertEqual(client.get(task["result_url"]).status_code, 409)
+            job = self.store.get(task_id)
+            self.store.claim([task_id], "test.service")
+            folder = Path(job["directory"])
+            (folder / "result.json").write_text('{"values":[5,-1]}')
+            (folder / "result-meta.json").write_text('{"metering":{"amount":0.001}}')
+            self.store.change(task_id, "completed", only_running=True)
+            self.assertEqual(client.get(task["result_url"]).json()["values"], [5, -1])
+            retrieve = client.get("/v1/videos/" + task_id).json()
+            self.assertEqual(retrieve["usage"]["cost"]["total_cost"], 0.001)
+            retry = client.post("/v1/videos", json={"model": "cuda-compute", "compute": payload,
+                                                     "compute_idempotency_key": "test-one"})
+            self.assertEqual(retry.json()["id"], task_id)
+            self.assertNotIn("usage", retry.json())
+
+    def test_cuda_backfill_runs_only_small_jobs_during_llm_inference(self):
+        async def scenario():
+            model = "qwen38-coder"
+            llm = self.store.enqueue(model, {"task_kind": "llm"})
+            small = self.store.enqueue("cuda-compute", {"task_kind": "cuda_compute", "program": "vector_add"})
+            private = self.store.enqueue("cuda-compute", {"task_kind": "cuda_compute", "program": "vector_add",
+                                                         "allow_llm_parallel": False})
+            large = self.store.enqueue("cuda-compute", {"task_kind": "cuda_compute", "program": "matrix_multiply"})
+            scheduler = Scheduler(self.store)
+            scheduler.model, scheduler.ready_at = model, time.time()
+            scheduler.llm_worker = self.store.models[model]["worker_unit"]
+            ready = self.store.ready()
+            cohort = self.store.load_selected([job for job in ready if job["id"] == llm["id"]])
+            ran = asyncio.Event()
+
+            async def llm_job(*args):
+                await asyncio.wait_for(ran.wait(), 5)
+                self.store.change(llm["id"], "completed", only_running=True)
+
+            async def compute_job(job, *, shared_stop):
+                self.assertEqual(self.store.job_status(llm["id"]), "in_progress")
+                self.assertEqual(job["id"], small["id"])
+                self.store.claim([job["id"]], "cuda-test.service", job["_queue_revision"])
+                self.store.change(job["id"], "completed", only_running=True)
+                ran.set()
+
+            with (patch.object(scheduler, "start_llm", new_callable=AsyncMock),
+                  patch.object(scheduler, "compute_headroom", new_callable=AsyncMock, return_value=True),
+                  patch.object(scheduler, "execute_compute", side_effect=compute_job),
+                  patch("video_gpu_scheduler.execute_llm_job", side_effect=llm_job)):
+                await scheduler.execute_llm(cohort, self.store.models[model])
+            self.assertEqual(self.store.job_status(small["id"]), "completed")
+            self.assertEqual(self.store.job_status(private["id"]), "queued")
+            self.assertEqual(self.store.job_status(large["id"]), "queued")
+
+        asyncio.run(scenario())
 
     def test_idempotency_and_metering(self):
         payload = {"task_kind": "blender_review", "params": {"samples": 32}}

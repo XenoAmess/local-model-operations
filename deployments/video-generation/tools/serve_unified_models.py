@@ -20,6 +20,8 @@ from blender_review import (
     MAX_IMAGES, MAX_UPLOAD, SOURCE, ReviewRequest, inspect_archive, ready as blender_ready,
     resolve_manifest, valid_sha, validate_samples,
 )
+from cuda_compute import KIND as COMPUTE_KIND, MODEL as COMPUTE_MODEL
+from cuda_compute import COMPUTE_REQUEST, MAX_ELEMENTS, MAX_REQUEST_BYTES, PROGRAM_CLASSES, RUNTIME_SECONDS, WORKER_PYTHON
 from queued_llm import SUPPORTED_OPERATIONS
 from video_queue import OMNI, REFINER, QueueConflict, QueueStore, ServiceUnavailable
 from video_service_state import service_status
@@ -53,11 +55,11 @@ def create_app(store=None, *, bifrost=BIFROST):
 
     app = FastAPI(title="Local shared model API", version="4.0", lifespan=lifespan)
 
-    async def body(request):
+    async def body(request, limit=32 * 1024**2):
         data = bytearray()
         async for chunk in request.stream():
             data.extend(chunk)
-            if len(data) > 32 * 1024**2:
+            if len(data) > limit:
                 raise HTTPException(413, "Submit large assets using their file upload endpoint")
         try:
             decoded = json.loads(data)
@@ -86,6 +88,28 @@ def create_app(store=None, *, bifrost=BIFROST):
         if not task or (kind and task["request"].get("task_kind", "video") != kind):
             raise HTTPException(404, "Unknown task")
         return task
+
+    def compute_params(data):
+        try:
+            return COMPUTE_REQUEST.validate_python(data)
+        except ValueError as error:
+            raise HTTPException(422, "Invalid parameters for the registered CUDA program") from error
+
+    def compute_view(task):
+        job_id = task["id"]
+        return dict(store.public(task), result_url=f"/v1/compute/jobs/{job_id}/result")
+
+    def provider_compute_view(job, *, settling=False):
+        value = {"id": job["id"], "model": COMPUTE_MODEL, "object": "video",
+                 "created_at": int(job["created"]), "status": job["status"]}
+        if job["status"] == "completed":
+            value["completed_at"] = int(job["updated"])
+            if settling:
+                meta = json.loads((Path(job["directory"]) / "result-meta.json").read_text())
+                value["usage"] = {"cost": {"total_cost": meta["metering"]["amount"]}}
+        elif job["status"] in {"cancelled", "failed"}:
+            value.update(status="failed", error={"code": job["status"], "message": job["error"] or job["status"]})
+        return value
 
     async def proxy(request, target, payload=None, *, extensions=False, cost_status=None):
         headers = {key: value for key, value in request.headers.items() if key in FORWARDED_HEADERS}
@@ -121,15 +145,19 @@ def create_app(store=None, *, bifrost=BIFROST):
     @app.get("/v1/models")
     def model_list():
         data = []
+        readiness = {"blender_review": blender_ready, COMPUTE_KIND: WORKER_PYTHON.is_file}
         for entry in store.models.values():
+            check = readiness.get(entry["adapter"])
             data.append({"id": entry["id"], "object": "model", "owned_by": "local",
                          "capabilities": entry["capabilities"], "max_inflight": entry["max_inflight"],
-                         "configured": blender_ready() if entry["adapter"] == "blender_review" else True})
+                         "configured": check() if check else True})
         return {"object": "list", "data": data}
 
     @app.get("/v1/capabilities")
     def capabilities():
         return {"schema_version": 1, "models": model_list()["data"],
+                "compute": {"model": COMPUTE_MODEL, "programs": PROGRAM_CLASSES, "max_elements": MAX_ELEMENTS,
+                            "runtime_limit_seconds": RUNTIME_SECONDS, "max_gpu_tasks": 1},
                 "render": {"kind": "blender_review", "source_commit": SOURCE, "engine": "EEVEE",
                            "blender_version": "5.3.0", "max_upload_bytes": MAX_UPLOAD, "max_images": MAX_IMAGES,
                            "resolution_per_side": [128, 4096], "samples": [1, 128], "max_gpu_tasks": 1}}
@@ -155,6 +183,10 @@ def create_app(store=None, *, bifrost=BIFROST):
             result.append({"task_id": row["id"], "model": row["model"], "status": row["status"],
                            "kind": view.get("kind", "video"), "images": receipt.get("images"),
                            "run_seconds": receipt.get("render_seconds", view.get("run_seconds")),
+                           **({"gpu_reserved_seconds": receipt.get("gpu_reserved_seconds")}
+                              if view.get("kind") == COMPUTE_KIND else {}),
+                           **({"gpu_shared_seconds": receipt.get("gpu_shared_seconds")}
+                              if view.get("kind") == COMPUTE_KIND else {}),
                            "output_video_seconds": view.get("seconds"), "size": view.get("size"),
                            "cost_estimate": receipt["metering"] if isinstance(receipt.get("metering"), dict) else None,
                            "metering": "see_bifrost_for_gateway_requests"})
@@ -190,7 +222,15 @@ def create_app(store=None, *, bifrost=BIFROST):
     @app.post("/v1/videos")
     @app.post("/v1/videos/regenerations")
     async def provider_video(request: Request):
-        name, data = video_payload(await body(request))
+        data = await body(request)
+        if data.get("model") == COMPUTE_MODEL and request.url.path == "/v1/videos":
+            if not WORKER_PYTHON.is_file() or COMPUTE_MODEL not in store.models:
+                raise HTTPException(503, "CUDA compute worker is unavailable")
+            params = compute_params(data.get("compute"))
+            payload = params.model_dump(exclude={"priority"}, exclude_defaults=True) | {"task_kind": COMPUTE_KIND}
+            job = enqueue(COMPUTE_MODEL, payload, params.priority, data.get("compute_idempotency_key"))
+            return JSONResponse(provider_compute_view(job), status_code=202)
+        name, data = video_payload(data)
         suffix = "/regenerations" if store.models[name]["adapter"] == "ic" else ""
         return await proxy(request, store.models[name]["api_url"] + "/v1/videos" + suffix, data)
 
@@ -208,6 +248,8 @@ def create_app(store=None, *, bifrost=BIFROST):
     @app.api_route("/v1/videos/{task_id}", methods=["GET", "DELETE"])
     @app.get("/v1/videos/{task_id}/{operation}")
     async def provider_video_result(request: Request, task_id: str, operation=""):
+        if task_id.startswith("compute_") and not operation and request.method == "GET":
+            return provider_compute_view(find(task_id, COMPUTE_KIND), settling=True)
         job = find(task_id, "video")
         name = job["model"]
         if not operation and request.method == "GET":
@@ -234,6 +276,46 @@ def create_app(store=None, *, bifrost=BIFROST):
             result = await provider_video_result(request, local_path.split("/")[-1])
             return {key: result[key] for key in PUBLIC_VIDEO_FIELDS if key in result} | {"id": trail.split("/")[-1]}
         return await proxy(request, "http://127.0.0.1:8006/v1/" + local_path)
+
+    @app.post("/v1/compute/jobs", status_code=202)
+    async def submit_compute(request: Request):
+        params = compute_params(await body(request, MAX_REQUEST_BYTES))
+        headers = {key: value for key, value in request.headers.items() if key in {"accept", "authorization"}}
+        headers.update({"x-bf-passthrough-extra-params": "true", "x-bf-lh-cost_status": "settles_on_completion"})
+        payload = {"model": COMPUTE_MODEL, "prompt": params.program, "compute": params.model_dump()}
+        if key := request.headers.get("idempotency-key"):
+            payload["compute_idempotency_key"] = key
+        try:
+            response = await app.state.client.post(bifrost + "/v1/videos", json=payload, headers=headers, timeout=15)
+        except httpx.HTTPError as error:
+            raise HTTPException(502, "Bifrost submission failed; retry with the same Idempotency-Key") from error
+        if response.is_error:
+            try:
+                return JSONResponse(response.json(), status_code=response.status_code)
+            except ValueError as error:
+                raise HTTPException(502, "Invalid Bifrost error response") from error
+        try:
+            task_id = response.json()["id"].removesuffix(":openai")
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise HTTPException(502, "Invalid Bifrost job response") from error
+        return compute_view(find(task_id, COMPUTE_KIND))
+
+    @app.get("/v1/compute/jobs/{task_id}")
+    def compute_status(task_id: str):
+        return compute_view(find(task_id, COMPUTE_KIND))
+
+    @app.delete("/v1/compute/jobs/{task_id}", status_code=202)
+    def compute_cancel(task_id: str):
+        find(task_id, COMPUTE_KIND)
+        job, active = store.cancel(task_id, "Cancelled by client")
+        return dict(compute_view(job), worker_stop_pending=active)
+
+    @app.get("/v1/compute/jobs/{task_id}/result")
+    def compute_result(task_id: str):
+        job = find(task_id, COMPUTE_KIND)
+        if job["status"] != "completed":
+            raise HTTPException(409, "Compute result is not ready")
+        return FileResponse(Path(job["directory"]) / "result.json", media_type="application/json")
 
     @app.put("/v1/render/assets/{digest}")
     async def upload_render_archive(digest: str, request: Request):

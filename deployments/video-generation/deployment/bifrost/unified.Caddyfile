@@ -8,7 +8,7 @@
 http://:8080 {
     bind 0.0.0.0
     route {
-        @shared path /v1/models /v1/capabilities /v1/usage /v1/queue /v1/queue/* /v1/files /v1/service/* /v1/render/*
+        @shared path /v1/models /v1/capabilities /v1/usage /v1/queue /v1/queue/* /v1/files /v1/service/* /v1/render/* /v1/compute/*
         handle @shared {
             reverse_proxy 127.0.0.1:8006
         }

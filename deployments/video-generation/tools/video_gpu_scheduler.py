@@ -14,6 +14,7 @@ import time
 import requests
 import httpx
 
+from cuda_compute import LLM_HEADROOM_MIB, RUNTIME_SECONDS, WORKER_PYTHON, hourly_rate, llm_shareable, metering
 from video_queue import OMNI, REFINER, ROOT, QueueChanged, QueueStore
 from h3_refiner_profiles import get_profile
 from model_registry import effective_duration, select_job, task_sort_key
@@ -69,7 +70,9 @@ class Scheduler:
                 registered.add("llmlab-fasth3-omni-bf16-worker.service")
                 units = sorted(registered) + memory.get("worker_units", [])
                 for unit in dict.fromkeys(units):
-                    if not unit or (unit not in registered and not unit.startswith(("llmlab-h3-2k-refiner-batch-", "llmlab-blender-review-"))):
+                    if not unit or (unit not in registered and not unit.startswith(
+                        ("llmlab-h3-2k-refiner-batch-", "llmlab-blender-review-", "llmlab-cuda-compute-")
+                    )):
                         continue
                     await systemctl("stop", unit, check=False)
                     active = await systemctl("is-active", unit, check=False)
@@ -108,7 +111,8 @@ class Scheduler:
     async def external_busy(self):
         output = await systemctl("list-units", "--state=running", "--no-legend",
                                  "llmlab-h3-2k-*.service", "llmlab-fasth3-omni.service",
-                                 "llmlab-coder-lan.service", "llmlab-minimax-h3*.service")
+                                 "llmlab-coder-lan.service", "llmlab-minimax-h3*.service",
+                                 "llmlab-cuda-compute-*.service")
         return bool(output.strip())
 
     def acquire(self):
@@ -172,6 +176,9 @@ class Scheduler:
             return
         self.state("loading_llm_worker")
         self.llm_worker = entry["worker_unit"]
+        if entry.get("isolated_unit"):
+            # A failed transient unit can remain loaded and block the next launch.
+            await systemctl("reset-failed", entry["isolated_unit"], check=False)
         await systemctl("start", self.llm_worker)
         deadline = time.monotonic() + entry.get("startup_timeout_seconds", 360)
         while time.monotonic() < deadline:
@@ -195,6 +202,9 @@ class Scheduler:
             await self.start_llm(entry, client)
             self.store.claim([job["id"] for job in jobs], self.llm_worker, jobs[0]["_queue_revision"])
             active = {}
+            shared_task = shared_job = None
+            shared_stop = asyncio.Event()
+            next_shared_probe = 0.0
 
             def send(batch):
                 for job in batch:
@@ -203,9 +213,16 @@ class Scheduler:
 
             send(jobs)
             try:
-                while active and not self.stop.is_set():
-                    self.state("llm_inference")
-                    done, _ = await asyncio.wait(active, timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
+                while (active or shared_task) and not self.stop.is_set():
+                    self.state("llm_and_cuda_compute" if shared_task else "llm_inference")
+                    waiting = set(active)
+                    if shared_task:
+                        waiting.add(shared_task)
+                    done, _ = await asyncio.wait(waiting, timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
+                    if shared_task in done:
+                        done.remove(shared_task)
+                        shared_task.result()
+                        shared_task = shared_job = None
                     for task in done:
                         job = active.pop(task)
                         try:
@@ -217,12 +234,23 @@ class Scheduler:
                             self.store.change(job["id"], "failed", str(error), only_running=True)
                         if self.store.job_status(job["id"]) == "completed":
                             self.recovery.record_success()
-                    self.current = list(active.values())
-                    if not active or len(active) >= entry["max_inflight"]:
+                    self.current = list(active.values()) + ([shared_job] if shared_job else [])
+                    if not active or self.recovery.snapshot()["paused"]:
                         continue
                     ready = self.store.ready()
                     selected = self.select(ready)
-                    if selected is None or selected["model"] != self.model:
+                    small = None
+                    if not shared_task and any(job["model"] == "cuda-compute" for job in ready):
+                        small = self.store.ready_small_compute()
+                        if small and (selected["model"] == self.model or selected["id"] == small["id"]):
+                            if time.monotonic() >= next_shared_probe:
+                                next_shared_probe = time.monotonic() + 1
+                                if await self.compute_headroom() and not self.stop.is_set():
+                                    shared_job = small
+                                    shared_task = asyncio.create_task(self.execute_shared_compute(small, shared_stop))
+                                    self.current.append(small)
+                                    continue
+                    if selected is None or selected["model"] != self.model or len(active) >= entry["max_inflight"]:
                         continue
                     batch = sorted((j for j in ready if j["model"] == self.model), key=task_sort_key)
                     batch = batch[:entry["max_inflight"] - len(active)]
@@ -231,13 +259,41 @@ class Scheduler:
                     except QueueChanged:
                         continue
                     send(self.store.load_selected(batch))
-                    self.current = list(active.values())
+                    self.current = list(active.values()) + ([shared_job] if shared_job else [])
                 if self.stop.is_set():
                     raise InterruptedError("Scheduler is stopping")
             finally:
+                shared_stop.set()
                 for task in active:
                     task.cancel()
                 await asyncio.gather(*active, return_exceptions=True)
+                if shared_task:
+                    await shared_task
+
+    async def compute_headroom(self):
+        try:
+            gpu_free = await asyncio.to_thread(subprocess.check_output, [
+                "nvidia-smi", "--id=0", "--query-gpu=memory.free", "--format=csv,noheader,nounits",
+            ], text=True, timeout=3)
+            used = await systemctl("show", "llmlab.slice", "-p", "MemoryCurrent", "--value")
+            with Path("/proc/meminfo").open() as stream:
+                host_available = next(int(line.split()[1]) for line in stream if line.startswith("MemAvailable:"))
+            return (int(gpu_free.strip()) >= LLM_HEADROOM_MIB and int(used) <= 86 * 1024**3
+                    and host_available >= 30 * 1024**2)
+        except (OSError, RuntimeError, ValueError, StopIteration, subprocess.SubprocessError):
+            return False
+
+    async def execute_shared_compute(self, job, shutdown):
+        try:
+            await self.execute_compute(job, shared_stop=shutdown)
+        except QueueChanged:
+            pass
+        except Exception as error:
+            message = f"{type(error).__name__}: {error}"
+            self.store.change(job["id"], "failed", message, only_running=True)
+            self.store.event("execution_failed", model=job["model"], error=message)
+            if isinstance(error, MemoryError):
+                self.recovery.record_failure([job["id"]], message, [])
 
     async def execute_omni(self, job):
         await self.start_backend()
@@ -414,6 +470,58 @@ class Scheduler:
             raise RuntimeError(message)
         self.store.change(job["id"], "completed", only_running=True)
 
+    async def execute_compute(self, job, *, shared_stop=None):
+        folder = Path(job["directory"])
+        unit = f"llmlab-cuda-compute-{job['id'][-12:]}-{time.time_ns()}"
+        worker = unit + ".service"
+        shared = shared_stop is not None
+        if shared and not llm_shareable(job["request"]):
+            raise ValueError("CUDA job requires its own GPU slot")
+        rate = hourly_rate()
+        self.store.claim([job["id"]], worker, job["_queue_revision"])
+        if not shared:
+            self.active_unit = worker
+        self.store.event("compute_dispatch", job=job["id"], shared_with_llm=shared)
+        command = ["/usr/bin/python3", str(ROOT / "llm-lab/scripts/run_isolated.py"), "--unit", unit,
+                   "--memory-gib", "2" if shared else "6", "--runtime-max-seconds", str(RUNTIME_SECONDS), "--wait", "--",
+                   str(WORKER_PYTHON), str(ROOT / "tools/cuda_compute_worker.py"), str(folder)]
+        started = time.monotonic()
+        if not shared:
+            self.state("cuda_computing")
+        with (folder / "launcher.log").open("ab") as log:
+            process = await asyncio.create_subprocess_exec(*command, stdout=log, stderr=log)
+            while process.returncode is None:
+                stopping = self.stop.is_set() or (shared and shared_stop.is_set())
+                if stopping or self.store.job_status(job["id"]) == "cancelled":
+                    await systemctl("stop", worker, check=False)
+                    await process.wait()
+                    if stopping:
+                        raise InterruptedError("Scheduler is stopping")
+                    if not shared:
+                        self.active_unit = None
+                    return
+                try:
+                    await asyncio.wait_for(process.wait(), 0.25)
+                except asyncio.TimeoutError:
+                    pass
+        seconds = time.monotonic() - started
+        if process.returncode:
+            result = await systemctl("show", worker, "-p", "Result", "--value", check=False)
+            log = await systemctl("status", worker, "--lines=20", "--no-pager", check=False)
+            if result == "oom-kill" or "out of memory" in log.lower():
+                raise MemoryError("CUDA compute exhausted its memory allowance")
+            raise RuntimeError(f"CUDA compute worker exited {process.returncode}; inspect {unit}")
+        if not shared:
+            self.active_unit = None
+        if self.store.job_status(job["id"]) == "cancelled":
+            return
+        result = json.loads((folder / "result.json").read_text())
+        time_field = "gpu_shared_seconds" if shared else "gpu_reserved_seconds"
+        receipt = {key: value for key, value in result.items() if key not in {"values", "checksum"}}
+        atomic_json(folder / "result-meta.json", receipt | {time_field: round(seconds, 6),
+                    "shared_with_llm": shared, "metering": metering(seconds, rate, shared=shared)})
+        self.store.change(job["id"], "completed", only_running=True)
+
     def cohort(self, selected, ready):
         entry = self.store.models[selected["model"]]
         if entry["adapter"] == "openai_llm":
@@ -501,6 +609,15 @@ class Scheduler:
                         await self.execute_llm(self.current, entry)
                     elif adapter == "blender_review":
                         await self.execute_blender(self.current[0])
+                    elif adapter == "cuda_compute":
+                        resources = await asyncio.to_thread(probe_resources, self.recovery.policy)
+                        if resources.get("gpu_compute_processes") != []:
+                            self.current = []
+                            await self.release()
+                            self.state("waiting_for_external_gpu_user")
+                            await asyncio.sleep(2)
+                            continue
+                        await self.execute_compute(self.current[0])
                     if any(self.store.job_status(job["id"]) == "completed" for job in self.current):
                         if self.ready_at is None:
                             self.ready_at = time.time()

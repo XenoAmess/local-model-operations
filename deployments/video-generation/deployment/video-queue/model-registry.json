@@ -29,12 +29,19 @@
       "isolated_unit": "llmlab-unified-qwen-worker.service",
       "max_inflight": 32,
       "max_pending": 128,
-      "startup_timeout_seconds": 360
+      "startup_timeout_seconds": 900
     },
     {
       "id": "blender-review",
       "adapter": "blender_review",
       "capabilities": ["motion_review", "eevee", "png", "zip"],
+      "max_inflight": 1,
+      "max_pending": 16
+    },
+    {
+      "id": "cuda-compute",
+      "adapter": "cuda_compute",
+      "capabilities": ["cuda", "vector_add", "matrix_multiply"],
       "max_inflight": 1,
       "max_pending": 16
     }

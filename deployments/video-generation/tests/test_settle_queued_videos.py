@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from settle_queued_videos import MODELS, reconcile
+from settle_queued_videos import COMPUTE_MODEL, MODELS, reconcile
 
 
 class QueueVideoSettlementTests(unittest.TestCase):
@@ -31,7 +31,8 @@ class QueueVideoSettlementTests(unittest.TestCase):
     def add_job(self, number, queue_status, *, model=MODELS[0], accounting="pending",
                 reason=None, receipt=None, runner=None, claimed_at=None, provider="openai",
                 provider_status="queued", attempts=0, next_check_at=None):
-        task_id = f"video_gen_{number:032x}"
+        prefix = "compute_" if model == COMPUTE_MODEL else "video_gen_"
+        task_id = f"{prefix}{number:032x}"
         if queue_status:
             self.queue.execute("INSERT INTO jobs VALUES (?, ?, ?)", (task_id, model, queue_status))
         self.billing.execute(
@@ -88,3 +89,10 @@ class QueueVideoSettlementTests(unittest.TestCase):
         ).fetchone(), ("original", "processing"))
         self.assertIsNone(rows[8])
         self.assertEqual(self.run_pass(), {"settling": 4, "needs_accounting_review": 1, "missing_queue_job": 1})
+
+    def test_compute_job_settles_via_the_same_provider_job(self):
+        task = self.add_job(1, "in_progress", model=COMPUTE_MODEL, next_check_at="2026-11-25")
+        self.assertEqual(self.run_pass(), {"deferred": 1})
+        self.queue.execute("UPDATE jobs SET status='completed' WHERE id=?", (task,))
+        self.assertEqual(self.run_pass(), {"handed_off": 1})
+        self.assertEqual(self.billing.execute("SELECT provider_status FROM batch_jobs").fetchone(), ("completed",))

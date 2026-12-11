@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep local video accounting tracked until the shared queue reports a terminal state."""
+"""Track local video and CUDA accounting until the shared queue reports a terminal state."""
 import argparse
 from collections import Counter
 from contextlib import closing
@@ -12,9 +12,11 @@ import sqlite3
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ("fasth3-omni-bf16", "open-h3-2k")
+COMPUTE_MODEL = "cuda-compute"
 ACTIVE = {"queued", "in_progress"}
 FINAL = {"completed": "completed", "failed": "failed", "cancelled": "failed"}
 VIDEO_ID = re.compile(r"video_gen_[a-f0-9]{32}:openai")
+COMPUTE_ID = re.compile(r"compute_[a-f0-9]{32}:openai")
 CLAIM_TTL = timedelta(minutes=5)
 
 
@@ -77,14 +79,16 @@ def reconcile(queue_db, bifrost_db, *, apply=False, now=None):
             "b.runner_id, b.claimed_at, b.updated_at, q.model AS queue_model, q.status AS queue_status "
             "FROM batch_jobs AS b "
             "LEFT JOIN queue.jobs AS q ON q.id = substr(b.batch_id, 1, length(b.batch_id) - 7) "
-            "WHERE b.kind = 'video' AND b.provider = 'openai' AND b.model IN (?, ?) "
-            "AND b.batch_id GLOB 'video_gen_*:openai' AND length(b.batch_id) = 49 "
+            "WHERE b.kind = 'video' AND b.provider = 'openai' "
+            "AND ((b.model IN (?, ?) AND b.batch_id GLOB 'video_gen_*:openai' AND length(b.batch_id) = 49) "
+            "OR (b.model = ? AND b.batch_id GLOB 'compute_*:openai' AND length(b.batch_id) = 47)) "
             "AND b.accounting_status IN ('pending', 'unpriceable', 'processing', 'error')",
-            MODELS,
+            (*MODELS, COMPUTE_MODEL),
         ).fetchall()
         with db:
             for row in jobs:
-                if not VIDEO_ID.fullmatch(row["batch_id"]):
+                pattern = COMPUTE_ID if row["model"] == COMPUTE_MODEL else VIDEO_ID
+                if not pattern.fullmatch(row["batch_id"]):
                     continue
                 action, update = plan(row, now)
                 if update and apply:
