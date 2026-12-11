@@ -1,5 +1,7 @@
 # CUDA 整数位集筛选接口草案
 
+服务已上线。当前字段和服务端验收见[统一模型服务](unified-model-service.md#cuda-位集筛选)，另有[首个研究批次回执](../../../docs/evidence/2026-12-12-cuda-bitset-first-research-batch.json)。
+
 ## 暴露范围
 
 在现有 `POST /v1/compute/jobs` 增加注册程序 `bitset_filter_v1`。客户端提交参数，服务端在 NVIDIA GPU 上执行无符号整数位运算。作业查询和结果下载沿用 `GET /v1/compute/jobs/{id}` 和 `GET /v1/compute/jobs/{id}/result`。沿用现有的排队、取消、`Idempotency-Key` 和计量规则。
